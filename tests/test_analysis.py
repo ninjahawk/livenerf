@@ -131,3 +131,59 @@ def test_baseline_is_exactly_the_first_window_when_day_1_starts_late():
     origin = runs[0].floor("D")
     window_starts = [origin + pd.Timedelta(days=10 * k) for k in range(3)]
     assert window_starts[0] < end <= window_starts[1]
+
+
+def test_speed_is_read_from_the_logs():
+    """Issue #16, on a committed pilot log: Claude Code reported 1569 ms, 1636 ms and 1340 ms for 29 tokens."""
+    from livenerf.analysis import load_samples
+    from livenerf.common import REPO_ROOT
+
+    df = load_samples(str(REPO_ROOT / "data" / "pilot" / "v1")).set_index("id")
+    row = df.loc["compute-000"]
+    assert (row["ttft_s"], row["answer_s"], row["api_s"]) == (1.569, 1.636, 1.340)
+    assert row["tokens_per_s"] == pytest.approx(29 / 1.340)
+
+
+def _series(days: int, tokens=lambda day, n: n, api_s=lambda day, n: 1.2 + n / 130) -> pd.DataFrame:
+    """One run a day of 20 questions of 100 to 2,000 tokens. A call takes 1.2 s to start, then 130 tokens/s."""
+    rows = []
+    for day in range(days):
+        for i in range(20):
+            n = tokens(day, 100 * (i + 1))
+            t = api_s(day, n)
+            rows.append({"run_created": pd.Timestamp("2026-09-24 05:00", tz="UTC") + pd.Timedelta(days=day),
+                         "item_hash": f"i{i}", "cluster": f"i{i}", "score": float((i + day) % 2), "error": None,
+                         "error_kind": None, "output_tokens": n, "reasoning_tokens": 0, "ttft_s": 0.9 * t,
+                         "answer_s": t + 0.1, "api_s": t, "tokens_per_s": n / t, "cli_version": "2.1.280",
+                         "harness_content": "aaa"})
+    return pd.DataFrame(rows)
+
+
+def test_shorter_answers_are_not_read_as_slower_serving():
+    from livenerf.analysis import summarize
+
+    df = _series(20, tokens=lambda day, n: n if day < 10 else 0.7 * n)  # days 11-20 think 30% less
+    base, window = summarize(df, freq="F").to_dict("records")
+    assert window["tokens_per_s_median"] < base["tokens_per_s_median"]  # looks slower, only because of the start-up time
+    assert window["answer_s_change_pct"] < -20
+    assert window["equal_length_change_pct"] == pytest.approx(0, abs=1e-6)
+
+
+def test_slower_serving_shows_at_equal_length():
+    from livenerf.analysis import speed_table, summarize
+
+    df = _series(20, api_s=lambda day, n: (1.2 + n / 130) * (1 if day < 10 else 1.25))
+    summary = summarize(df, freq="F")
+    assert summary["equal_length_change_pct"].iloc[1] == pytest.approx(25)
+    base, window = speed_table(summary).splitlines()[2:]
+    assert base.endswith("| baseline | baseline | baseline |") and "+25.0%" in window
+
+
+def test_logs_without_timings_leave_the_primary_table_alone():
+    from livenerf.analysis import SPEED_COLUMNS, decision, markdown_table, speed_table, summarize
+
+    timed = _series(30)
+    untimed = timed.assign(**dict.fromkeys((*SPEED_COLUMNS, "api_s"), math.nan))
+    a, b = summarize(timed, freq="F"), summarize(untimed, freq="F")
+    assert markdown_table(a) == markdown_table(b) and decision(a) == decision(b)
+    assert speed_table(b).splitlines()[-1].endswith("| - | - | - | - | - | - |")

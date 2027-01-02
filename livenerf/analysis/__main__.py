@@ -5,7 +5,8 @@ Prints, in order:
    difference against the 10-day baseline (series days 1-10), plus the pre-registered decision rule
    applied to the 10-day windows (days 11-20 and 21-30)
 2. the secondary arms: the synthetic panel (same model) and the control model
-3. per-family detail, with chance-normalized scores and classifier events
+   (each with its serving speed: time to first token, time to the full answer, tokens per second)
+3. per-family detail, with chance-normalized scores, speed and classifier events
 4. secondary analysis 7: the primary statistic without the questions the item audit flagged
 """
 
@@ -15,7 +16,8 @@ import sys
 import pandas as pd
 
 from ..common import REPO_ROOT
-from . import baseline_end_for, control, decision, load_samples, markdown_table, primary, realized_mde, summarize, synthetic
+from . import (SPEED_COLUMNS, baseline_end_for, control, decision, load_samples, markdown_table, primary, realized_mde,
+               speed_table, summarize, synthetic)
 
 
 def _family_table(df: pd.DataFrame) -> str:
@@ -23,6 +25,7 @@ def _family_table(df: pd.DataFrame) -> str:
     t = ok.groupby(["model", "family"]).agg(
         samples=("score", "size"), score=("score", "mean"), chance=("chance", "first"), exact=("exact", "mean"),
         answered=("answered", "mean"), output_tokens_median=("output_tokens", "median"),
+        **{f"{c}_median": (c, "median") for c in SPEED_COLUMNS},
     )
     # a multiple-choice score is quoted with its chance-normalized version: (score - chance) / (1 - chance)
     t["score_above_chance"] = (t["score"] - t["chance"]) / (1 - t["chance"])
@@ -95,6 +98,7 @@ def main() -> None:
             for d in decision(summary):
                 verdict = "CHANGE DECLARED" if d["change_declared"] else ("qualifies" if d["qualifies"] else "no change")
                 print(f"  {d['window']}: {verdict}")
+        print("\n  serving speed (report only, not in the decision rule):\n" + speed_table(summary))
         print()
     flagged = audit_flagged()
     if flagged and len(prim):
